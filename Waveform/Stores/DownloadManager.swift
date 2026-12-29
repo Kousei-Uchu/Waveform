@@ -100,7 +100,9 @@ final class DownloadManager: ObservableObject {
         kinds: Set<TrackKind>,
         forceKinds: Set<TrackKind> = []
     ) async -> MediaItem? {
-        var wanted = downloadable(kinds.intersection(ref.availableKinds), for: ref)
+        // An explicit request for video beats the Audio Only tier.
+        let requested = kinds.intersection(ref.availableKinds)
+        var wanted = forceKinds.contains(.video) || kinds == [.video] ? requested : downloadable(requested, for: ref)
         let existing = library.existingItem(matching: ref.source)
         if let existing {
             if existing.info.videoSkipReason != nil, !forceKinds.contains(.video), ref.availableKinds.contains(.audio) {

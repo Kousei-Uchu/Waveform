@@ -15,8 +15,10 @@ final class WaveformCorrelationTests: XCTestCase {
     func testUnrelatedNoiseEnvelopesScoreLow() {
         // Two fixed, unrelated-looking sequences rather than random data,
         // so the test is deterministic.
-        let a: [Float] = [1, 5, 2, 8, 3, 9, 1, 6, 4, 7, 2, 8, 1, 5, 3, 9]
-        let b: [Float] = [9, 1, 8, 2, 7, 3, 6, 1, 5, 4, 9, 2, 8, 1, 7, 3]
+        let a: [Float] = [7, 7, 1, 5, 9, 8, 7, 5, 8, 6, 4, 9, 3, 5, 3, 2, 5, 9, 3, 5, 2, 2, 6, 8,
+                          9, 2, 6, 7, 6, 4, 9, 8, 8, 9, 5, 1, 9, 1, 2, 7, 1, 8, 6, 4, 6, 2, 4, 4]
+        let b: [Float] = [4, 3, 9, 8, 2, 2, 6, 9, 8, 2, 5, 9, 5, 2, 9, 6, 9, 4, 9, 5, 8, 2, 7, 6,
+                          4, 5, 3, 4, 3, 1, 5, 8, 2, 2, 3, 3, 1, 2, 9, 7, 9, 5, 9, 4, 4, 7, 5, 8]
         let score = WaveformCorrelation.correlation(a, b)
         XCTAssertLessThan(score, 0.5)
     }

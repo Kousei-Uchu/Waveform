@@ -182,23 +182,22 @@ public final class PlaybackQueue: ObservableObject {
     }
 
     /// Replaces every remote queue entry backed by `source` with the supplied
-    /// library item, preserving each entry's position and track kind.
-    public func replaceRemote(matching source: MediaSource, with item: MediaItem) {
+    /// library item, preserving each entry's position and track kind. A slot
+    /// is left streaming if the item has nothing to play for it, unless its
+    /// video was deliberately skipped. Returns whether anything changed.
+    @discardableResult
+    public func replaceRemote(matching source: MediaSource, with item: MediaItem) -> Bool {
+        var didReplace = false
         for index in entries.indices {
-            guard case .remote(let ref) = entries[index].playable,
-                  ref.source == source else {
-                continue
-            }
-
             let entry = entries[index]
+            guard case .remote(let ref) = entry.playable, ref.source == source else { continue }
 
-            entries[index] = QueueEntry(
-                playable: .library(item),
-                kind: entry.kind,
-                id: entry.id
-            )
+            let audioStandsIn = entry.kind == .video && item.hasAudio && item.info.videoSkipReason != nil
+            guard item.fileURL(for: entry.kind) != nil || audioStandsIn else { continue }
+
+            entries[index] = QueueEntry(playable: .library(item), kind: entry.kind, id: entry.id)
+            didReplace = true
         }
-
-        rebuildPlayOrder()
+        return didReplace
     }
 }

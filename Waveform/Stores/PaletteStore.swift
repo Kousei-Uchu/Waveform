@@ -198,16 +198,16 @@ final class PaletteStore: ObservableObject {
         }
     }
 
-    /// Same trick, for `titleTextColor(for:fallback:)`.
+    /// Same trick, for `textColor(for:fallback:)`.
     private func rawTitleTextColor(_ swatches: SwatchMap, _ kind: SwatchKind, fallback: PaletteColor) -> PaletteColor {
         switch kind {
         case .dominant: fatalError("dominant has no swatch role")
-        case .vibrant: return swatches.titleTextColor(for: .vibrant, fallback: fallback)
-        case .muted: return swatches.titleTextColor(for: .muted, fallback: fallback)
-        case .darkVibrant: return swatches.titleTextColor(for: .darkVibrant, fallback: fallback)
-        case .darkMuted: return swatches.titleTextColor(for: .darkMuted, fallback: fallback)
-        case .lightVibrant: return swatches.titleTextColor(for: .lightVibrant, fallback: fallback)
-        case .lightMuted: return swatches.titleTextColor(for: .lightMuted, fallback: fallback)
+        case .vibrant: return swatches.textColor(for: .vibrant, fallback: fallback)
+        case .muted: return swatches.textColor(for: .muted, fallback: fallback)
+        case .darkVibrant: return swatches.textColor(for: .darkVibrant, fallback: fallback)
+        case .darkMuted: return swatches.textColor(for: .darkMuted, fallback: fallback)
+        case .lightVibrant: return swatches.textColor(for: .lightVibrant, fallback: fallback)
+        case .lightMuted: return swatches.textColor(for: .lightMuted, fallback: fallback)
         }
     }
 

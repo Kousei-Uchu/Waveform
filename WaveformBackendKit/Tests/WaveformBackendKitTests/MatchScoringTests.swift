@@ -39,8 +39,8 @@ final class MatchScoringTests: XCTestCase {
         )
         let scored = Match.scoreCandidate(target: target, candidate: candidate, relativeViews: 1.0)
         XCTAssertGreaterThan(scored.total, 0.75)
-        XCTAssertEqual(scored.parts.title, 1, accuracy: 0.0001)
-        XCTAssertEqual(scored.parts.duration, 1, accuracy: 0.0001)
+        XCTAssertEqual(scored.parts.title ?? -1, 1, accuracy: 0.0001)
+        XCTAssertEqual(scored.parts.duration ?? -1, 1, accuracy: 0.0001)
     }
 
     func testScoreCandidateLowForUnrelatedContent() {

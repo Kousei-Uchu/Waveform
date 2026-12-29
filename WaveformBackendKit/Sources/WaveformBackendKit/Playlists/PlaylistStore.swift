@@ -102,7 +102,9 @@ public final class PlaylistStore: ObservableObject {
     }
 
     public func items(in playlist: Playlist, library: LibraryStore) -> [MediaItem] {
-        playlist.itemIDs.compactMap { library.item(withID: $0) }
+        // The caller may hold a copy from before items were added.
+        let current = playlists.first { $0.id == playlist.id } ?? playlist
+        return current.itemIDs.compactMap { library.item(withID: $0) }
     }
 
     public func likedItems(library: LibraryStore) -> [MediaItem] {

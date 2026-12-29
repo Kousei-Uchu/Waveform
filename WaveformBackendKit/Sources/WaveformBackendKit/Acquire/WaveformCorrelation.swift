@@ -94,7 +94,7 @@ public enum WaveformCorrelation {
         var conversionError: NSError?
         converter.convert(to: targetBuffer, error: &conversionError) { _, outStatus in
             if suppliedInput {
-                outStatus.pointee = .noDataNow
+                outStatus.pointee = .endOfStream
                 return nil
             }
             suppliedInput = true
@@ -144,19 +144,20 @@ public enum WaveformCorrelation {
                 let xs = Array(x[0..<len])
                 let ys = Array(y[lag..<(lag + len)])
 
-                var sx: Float = 0, sy: Float = 0, sxx: Float = 0, syy: Float = 0, sxy: Float = 0
-                vDSP_sve(xs, 1, &sx, vDSP_Length(len))
-                vDSP_sve(ys, 1, &sy, vDSP_Length(len))
-                vDSP_svesq(xs, 1, &sxx, vDSP_Length(len))
-                vDSP_svesq(ys, 1, &syy, vDSP_Length(len))
-                vDSP_dotpr(xs, 1, ys, 1, &sxy, vDSP_Length(len))
-
-                let lenF = Float(len)
-                let cov = sxy - (sx * sy) / lenF
-                let vx = sxx - (sx * sx) / lenF
-                let vy = syy - (sy * sy) / lenF
+                // Double, with the mean removed first: a nearly flat envelope
+                // loses all its precision in Float and can "correlate" above 1.
+                let mx = xs.reduce(0.0) { $0 + Double($1) } / Double(len)
+                let my = ys.reduce(0.0) { $0 + Double($1) } / Double(len)
+                var cov = 0.0, vx = 0.0, vy = 0.0
+                for i in 0..<len {
+                    let dx = Double(xs[i]) - mx
+                    let dy = Double(ys[i]) - my
+                    cov += dx * dy
+                    vx += dx * dx
+                    vy += dy * dy
+                }
                 guard vx > 0, vy > 0 else { continue }
-                let r = Double(cov / sqrtf(vx * vy))
+                let r = min(cov / (vx * vy).squareRoot(), 1)
                 if r > best { best = r }
             }
         }

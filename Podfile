@@ -9,7 +9,7 @@ target 'Waveform-iOS' do
 
   # Pods for Waveform-iOS
 
-  platform :ios, '8.4'
+  platform :ios, '18.0'
   pod 'MobileVLCKit', '~>3.3.0'
 end
 
@@ -19,7 +19,7 @@ target 'Waveform-macOS' do
 
   # Pods for Waveform-macOS
   
-  platform :macos, '10.9'
+  platform :macos, '14.0'
   pod 'VLCKit', '~>3.3.0'
 
 end
@@ -29,6 +29,7 @@ target 'WaveformWidgets' do
   use_frameworks!
 
   # Pods for WaveformWidgets
+  platform :ios, '18.0'
 
 end
 
@@ -59,9 +60,3 @@ post_install do |installer|
     end
   end
 end
-
-pod 'swift-vibrant'
-
-
-
-

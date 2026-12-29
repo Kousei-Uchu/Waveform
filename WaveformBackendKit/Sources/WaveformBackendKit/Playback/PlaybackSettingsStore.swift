@@ -6,45 +6,45 @@ import Foundation
 @MainActor
 public final class PlaybackSettingsStore: ObservableObject {
     @Published public var normalizeVolume: Bool {
-        didSet { UserDefaults.standard.set(normalizeVolume, forKey: Keys.normalize) }
+        didSet { defaults.set(normalizeVolume, forKey: Keys.normalize) }
     }
 
     /// Seconds of overlap between tracks. `0` disables crossfading.
     @Published public var crossfadeDuration: TimeInterval {
-        didSet { UserDefaults.standard.set(crossfadeDuration, forKey: Keys.crossfade) }
+        didSet { defaults.set(crossfadeDuration, forKey: Keys.crossfade) }
     }
 
     /// Which streams to download. A selection among what YouTube offers,
     /// never a transcode.
     @Published public var audioQuality: AudioQuality {
-        didSet { UserDefaults.standard.set(audioQuality.rawValue, forKey: Keys.audioQuality) }
+        didSet { defaults.set(audioQuality.rawValue, forKey: Keys.audioQuality) }
     }
 
     @Published public var videoQuality: VideoQuality {
-        didSet { UserDefaults.standard.set(videoQuality.rawValue, forKey: Keys.videoQuality) }
+        didSet { defaults.set(videoQuality.rawValue, forKey: Keys.videoQuality) }
     }
 
     /// Off by default: no downloads on mobile data, hotspots or in Low Data Mode.
     @Published public var allowMeteredDownloads: Bool {
-        didSet { UserDefaults.standard.set(allowMeteredDownloads, forKey: Keys.allowMetered) }
+        didSet { defaults.set(allowMeteredDownloads, forKey: Keys.allowMetered) }
     }
 
     /// Opt-in while it's new: `AVPlayer` for local MP4/M4A files.
     @Published public var useNativePlayer: Bool {
-        didSet { UserDefaults.standard.set(useNativePlayer, forKey: Keys.useNativePlayer) }
+        didSet { defaults.set(useNativePlayer, forKey: Keys.useNativePlayer) }
     }
 
     // MARK: - Shrink (§3) — only consulted when the user explicitly taps
     // Shrink on a library item; never on the download hot path.
 
     @Published public var shrinkAV1CRF: Int {
-        didSet { UserDefaults.standard.set(shrinkAV1CRF, forKey: Keys.av1CRF) }
+        didSet { defaults.set(shrinkAV1CRF, forKey: Keys.av1CRF) }
     }
     @Published public var shrinkAV1Preset: Int {
-        didSet { UserDefaults.standard.set(shrinkAV1Preset, forKey: Keys.av1Preset) }
+        didSet { defaults.set(shrinkAV1Preset, forKey: Keys.av1Preset) }
     }
     @Published public var shrinkOpusBitrateKbps: Int {
-        didSet { UserDefaults.standard.set(shrinkOpusBitrateKbps, forKey: Keys.opusBitrate) }
+        didSet { defaults.set(shrinkOpusBitrateKbps, forKey: Keys.opusBitrate) }
     }
 
     private enum Keys {
@@ -60,7 +60,11 @@ public final class PlaybackSettingsStore: ObservableObject {
         static let opusBitrate = "waveformbackendkit.shrinkOpusBitrateKbps"
     }
 
+    /// Where settings are read from and written back to.
+    private let defaults: UserDefaults
+
     public init(userDefaults: UserDefaults = .standard) {
+        self.defaults = userDefaults
         self.normalizeVolume = userDefaults.bool(forKey: Keys.normalize)
         self.crossfadeDuration = (userDefaults.object(forKey: Keys.crossfade) as? TimeInterval) ?? 0
         let storedCap = userDefaults.object(forKey: Keys.resolutionCap) as? Int

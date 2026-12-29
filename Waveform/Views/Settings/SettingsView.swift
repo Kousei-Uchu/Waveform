@@ -22,6 +22,8 @@ struct SettingsView: View {
     #endif
 
     @State private var migrationResult: String?
+    @State private var matchReport: [String] = []
+    @State private var isMatching = false
 
     private let crossfadeOptions: [TimeInterval] = [0, 3, 6, 10]
 
@@ -45,7 +47,9 @@ struct SettingsView: View {
                 librarySection
                 acquireSection
                 downloadsSection
-                shrinkSection
+                if ShrinkSupport.runner != nil {
+                    shrinkSection
+                }
                 playbackSection
                 accessibilitySection
             }
@@ -80,6 +84,16 @@ struct SettingsView: View {
                 } catch {
                     migrationResult = "Failed: \(error.localizedDescription)"
                 }
+            }
+            Button(isMatching ? "Comparing…" : "Check Audio Matches") {
+                Task { await buildMatchReport() }
+            }
+            .disabled(isMatching)
+            if !matchReport.isEmpty {
+                Text(matchReport.joined(separator: "\n"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
             }
             if let migrationResult {
                 Text(migrationResult)
@@ -131,6 +145,31 @@ struct SettingsView: View {
     }
 
     // MARK: - Downloads
+
+    /// Read-only: compares each song's audio with its video's soundtrack.
+    private func buildMatchReport() async {
+        isMatching = true
+        defer { isMatching = false }
+        matchReport = []
+        for item in library.items {
+            guard let song = item.fileURL(for: .audio), let video = item.fileURL(for: .video) else { continue }
+            let title = item.info.itemTitle
+            do {
+                if let match = try await AudioMatcher.match(song: song, in: video) {
+                    let numbers = String(format: "offset %.2f s, error %.3f, coverage %.0f%%",
+                                         match.offset, match.bitErrorRate, match.coverage * 100)
+                    matchReport.append("\(title): \(match.isWholeTrack ? "match" : "no match"), \(numbers)")
+                } else {
+                    matchReport.append("\(title): no overlap")
+                }
+            } catch {
+                matchReport.append("\(title): couldn't read (\(error.localizedDescription))")
+            }
+        }
+        if matchReport.isEmpty {
+            matchReport = ["No tracks have both audio and video."]
+        }
+    }
 
     private func qualityLabel(_ title: String, _ subtitle: String) -> some View {
         VStack(alignment: .leading) {

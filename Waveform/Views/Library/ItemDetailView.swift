@@ -9,6 +9,7 @@ struct ItemDetailView: View {
     @EnvironmentObject private var player: MediaPlayerController
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var settings: PlaybackSettingsStore
+    @EnvironmentObject private var downloads: DownloadManager
 
     @State private var shrinkKind: TrackKind?
 
@@ -112,6 +113,7 @@ struct ItemDetailView: View {
 
 
                 mediaSection(for: item)
+                addVideoSection(for: item)
                 detailsSection(for: item)
             }
             .padding()
@@ -177,6 +179,53 @@ struct ItemDetailView: View {
         }
     }
 
+    /// Adds video to a saved song. Also how a skipped still-image video is
+    /// downloaded anyway, after the original prompt is gone.
+    @ViewBuilder
+    private func addVideoSection(for item: MediaItem) -> some View {
+        if item.hasAudio, !item.hasVideo, item.info.source.youtubeID != nil {
+            let ref = videoRef(for: item)
+            let skipped = item.info.videoSkipReason != nil
+            let needsConfirmation = downloads.confidenceIssues[ref.id] != nil
+            VStack(spacing: 6) {
+                if skipped {
+                    Text("Video was skipped because it looks like a still image.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if case .downloading = downloads.states[ref.id] {
+                    ProgressView("Downloading video…")
+                } else {
+                    Button(skipped || needsConfirmation ? "Download Video Anyway" : "Download Video") {
+                        let force: Set<TrackKind> = skipped || needsConfirmation ? [.video] : []
+                        Task {
+                            _ = await downloads.download(ref, kinds: [.video], forceKinds: force)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                }
+                if case .failed(let message) = downloads.states[ref.id] {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+            }
+        }
+    }
+
+    private func videoRef(for item: MediaItem) -> RemoteRef {
+        let youtubeID = item.info.source.youtubeID ?? ""
+        return RemoteRef(
+            id: "youtube:\(youtubeID)",
+            title: item.title,
+            author: item.author,
+            duration: item.duration,
+            source: item.info.source,
+            availableKinds: [.audio, .video]
+        )
+    }
+
     @ViewBuilder
     private func mediaRow(kind: TrackKind, media: MediaFile, url: URL) -> some View {
         HStack(alignment: .top) {
@@ -190,18 +239,13 @@ struct ItemDetailView: View {
                     Label("Shrunk", systemImage: "checkmark.circle.fill")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                } else if ShrinkSupport.runner == nil {
-                    Text("Shrink isn't available in this build yet.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
                 }
             }
             Spacer()
-            if !media.shrunk {
+            if !media.shrunk, ShrinkSupport.runner != nil {
                 Button("Shrink") { shrinkKind = kind }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(ShrinkSupport.runner == nil)
             }
         }
     }
