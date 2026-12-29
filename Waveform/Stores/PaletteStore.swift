@@ -44,6 +44,52 @@ final class PaletteStore: ObservableObject {
         return currentItemID.flatMap { secondaryCache[$0] }
     }
 
+    // MARK: - Persistence
+
+    /// Bump the filename whenever the selection logic changes, so old
+    /// results are recomputed.
+    private static let fileName = "waveform-palettes-v1.json"
+
+    /// Colors are stored before contrast correction, which is applied on load.
+    private struct StoredPair: Codable {
+        var primary: String
+        var secondary: String
+    }
+
+    private var stored: [String: StoredPair] = [:]
+
+    private var fileURL: URL {
+        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory.appendingPathComponent(Self.fileName)
+    }
+
+    private init() {
+        guard let data = try? Data(contentsOf: fileURL),
+              let saved = try? JSONDecoder().decode([String: StoredPair].self, from: data)
+        else { return }
+        stored = saved
+        for (itemID, pair) in saved {
+            guard let primary = Color(paletteHex: pair.primary),
+                  let secondary = Color(paletteHex: pair.secondary)
+            else { continue }
+            cache[itemID] = primary.wcagCorrected()
+            secondaryCache[itemID] = secondary.wcagCorrected()
+        }
+    }
+
+    private func save(itemID: String, primary: Color, secondary: Color) {
+        stored[itemID] = StoredPair(primary: hex(primary), secondary: hex(secondary))
+        guard let data = try? JSONEncoder().encode(stored) else { return }
+        try? data.write(to: fileURL, options: .atomic)
+    }
+
+    private func hex(_ color: Color) -> String {
+        let (red, green, blue) = rgbComponents(of: color)
+        func byte(_ value: Double) -> Int { Int(min(max(value.rounded(), 0), 255)) }
+        return String(format: "#%02X%02X%02X", byte(red), byte(green), byte(blue))
+    }
+
     func color(for itemID: String) -> Color? {
         cache[itemID]
     }
@@ -67,8 +113,9 @@ final class PaletteStore: ObservableObject {
                 swatchMaps[itemID] = swatches
 
                 let pair = accentPair(dominant: palette.dominant, swatches: swatches, sourceImage: cgImage)
-                cache[itemID] = pair.primary
-                secondaryCache[itemID] = pair.secondary
+                cache[itemID] = pair.primary.wcagCorrected()
+                secondaryCache[itemID] = pair.secondary.wcagCorrected()
+                save(itemID: itemID, primary: pair.primary, secondary: pair.secondary)
             } catch {
                 // leave uncached
             }
@@ -212,8 +259,7 @@ final class PaletteStore: ObservableObject {
         let fallbackColor = dominant.flatMap { Color(paletteHex: $0.hex) } ?? .black
 
         guard let primary = candidates.max(by: { interestScore(for: $0) < interestScore(for: $1) }) else {
-            let corrected = fallbackColor.wcagCorrected()
-            return (corrected, corrected.pleasantComplement())
+            return (fallbackColor, fallbackColor.wcagCorrected().pleasantComplement())
         }
 
         let secondaryPool = candidates.filter { $0.kind != primary.kind }
@@ -221,15 +267,9 @@ final class PaletteStore: ObservableObject {
             contrastScore(candidate: $0, against: primary) < contrastScore(candidate: $1, against: primary)
         })
 
-        // WCAG correction happens here, once, before caching — every call
-        // site downstream (`BackgroundView`'s gradient, glass tint, text
-        // colors) reads `currentTint`/`currentSecondaryTint` assuming
-        // they're already safe to put white or black text over, rather
-        // than each needing to re-check and correct independently.
-        let correctedPrimary = primary.color.wcagCorrected()
-        let correctedSecondary = (secondary?.color ?? primary.color.pleasantComplement()).wcagCorrected()
-
-        return (correctedPrimary, correctedSecondary)
+        // Returned uncorrected: the caller applies WCAG correction, both
+        // for fresh results and for ones restored from disk.
+        return (primary.color, secondary?.color ?? primary.color.pleasantComplement())
     }
 
     /// Weighted mostly toward saturation (that's what makes a color read

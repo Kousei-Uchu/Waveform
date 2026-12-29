@@ -305,7 +305,6 @@ struct SearchDownloadView: View {
         await downloads.download(
             ref,
             kinds: ref.availableKinds,
-            capOverride: playbackSettings.downloadResolutionCap,
             forceKinds: forceAll ? ref.availableKinds : []
         )
     }

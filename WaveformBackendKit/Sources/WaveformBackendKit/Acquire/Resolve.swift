@@ -25,6 +25,8 @@ public enum Resolve {
         public let url: URL
         public let codec: String
         public let container: String
+        /// Identifies the exact encoding across URL refreshes, for resuming.
+        var resumeKey: String? = nil
     }
 
     /// What `streamTarget(for:kind:)` hands back for live playback:
@@ -151,7 +153,8 @@ public enum Resolve {
     public static func downloadPlan(
         for ref: RemoteRef,
         kind: TrackKind,
-        cap: DownloadResolutionCap
+        audioQuality: AudioQuality,
+        videoQuality: VideoQuality
     ) async throws -> DownloadPlan {
 
         let videoID = try youTubeVideoID(for: ref)
@@ -160,9 +163,8 @@ public enum Resolve {
         switch kind {
 
         case .audio:
-            guard let stream = streams
-                .filterAudioOnly()
-                .highestAudioBitrateStream()
+            guard let stream = audioStream(from: streams, quality: audioQuality)
+                ?? streams.filterAudioOnly().highestAudioBitrateStream()
             else {
                 WFLog.resolve.error("No playable audio stream for \(videoID, privacy: .public).")
                 throw ResolveError.noStreamAvailable(
@@ -171,7 +173,7 @@ public enum Resolve {
                 )
             }
 
-            return .single(picked(from: stream))
+            return .single(picked(from: stream, videoID: videoID))
 
         case .video:
             // Prefer a separate H.264 video-only + AAC audio-only
@@ -184,40 +186,29 @@ public enum Resolve {
             // disk — see `adaptivePlan`'s doc comment for why this is
             // restricted to H.264/AAC specifically rather than
             // AV1/VP9/Opus too.
-            if let plan = adaptivePlan(from: streams, cap: cap) {
+            if let plan = adaptivePlan(from: streams, videoID: videoID, audioQuality: audioQuality, videoQuality: videoQuality) {
                 return plan
             }
 
             // Fall back to a progressive (video+audio combined) stream
             // when no muxable adaptive pair was available.
-            let progressive = streams.filterVideoAndAudio()
-            let progressiveUnderCap = filteredByCap(progressive, cap: cap)
-            let progressivePool = progressiveUnderCap.isEmpty ? progressive : progressiveUnderCap
-
-            if let stream = highestResolution(in: progressivePool) {
-                return .single(picked(from: stream))
+            if let stream = videoStream(from: streams.filterVideoAndAudio(), quality: videoQuality) {
+                return .single(picked(from: stream, videoID: videoID))
             }
 
             WFLog.resolve.warning("No progressive video+audio stream for \(videoID, privacy: .public) — falling back to a video-only stream; this download will have no audio track.")
 
             let candidates = streams.filterVideoOnly()
-            let underCap = filteredByCap(candidates, cap: cap)
-
-            // If nothing exists under the cap, use the smallest available
-            // video stream rather than refusing the download.
-            let pool = underCap.isEmpty ? candidates : underCap
 
             // Prefer AV1 where available — this is a single silent
             // file, no muxing/AVFoundation involved, so the AV1-can't-
             // be-muxed-without-ffmpeg restriction above doesn't apply
             // here.
-            let av1Streams = pool.filter {
+            let av1Streams = candidates.filter {
                 $0.videoCodec == .av1
             }
 
-            let ranked = av1Streams.isEmpty ? pool : av1Streams
-
-            guard let stream = highestResolution(in: ranked) else {
+            guard let stream = videoStream(from: av1Streams.isEmpty ? candidates : av1Streams, quality: videoQuality) else {
                 WFLog.resolve.error("No playable video stream at all for \(videoID, privacy: .public).")
                 throw ResolveError.noStreamAvailable(
                     kind: .video,
@@ -225,16 +216,13 @@ public enum Resolve {
                 )
             }
 
-            return .single(picked(from: stream))
+            return .single(picked(from: stream, videoID: videoID))
         }
     }
 
-    /// Picks the best H.264 (`avc1`) video-only stream (highest
-    /// resolution, under `cap`) and pairs it with the best AAC (`mp4a`)
-    /// audio-only stream (highest bitrate, never capped — matching how
-    /// audio downloads have never been capped elsewhere in this file).
-    /// `nil` when either half doesn't exist, so the caller can fall
-    /// through to a progressive stream instead.
+    /// Picks the H.264 video-only stream and AAC audio-only stream that
+    /// match the chosen tiers. `nil` when either half doesn't exist, so the
+    /// caller can fall through to a progressive stream instead.
     ///
     /// Deliberately narrower than "any video-only + any audio-only
     /// pairing": `Mux.swift` combines the two via `AVFoundation`
@@ -254,60 +242,81 @@ public enum Resolve {
     /// halves itself and never writes a combined file to disk.
     private static func adaptivePlan(
         from streams: [YouTubeKit.Stream],
-        cap: DownloadResolutionCap
+        videoID: String,
+        audioQuality: AudioQuality,
+        videoQuality: VideoQuality
     ) -> DownloadPlan? {
 
         let videoOnly = streams.filterVideoOnly().filter { $0.videoCodec == .avc1 }
-        let videoUnderCap = filteredByCap(videoOnly, cap: cap)
-        let videoPool = videoUnderCap.isEmpty ? videoOnly : videoUnderCap
-
-        let audioOnly = streams.filterAudioOnly().filter { $0.audioCodec == .mp4a }
 
         guard
-            let videoStream = highestResolution(in: videoPool),
-            let audioStream = audioOnly.highestAudioBitrateStream()
+            let video = videoStream(from: videoOnly, quality: videoQuality),
+            let audio = audioStream(from: streams, quality: audioQuality)
         else {
             return nil
         }
 
-        return .adaptive(video: picked(from: videoStream), audio: picked(from: audioStream))
+        return .adaptive(video: picked(from: video, videoID: videoID), audio: picked(from: audio, videoID: videoID))
     }
 
     // MARK: - Private
 
-    private static func highestResolution(
-        in streams: [YouTubeKit.Stream]
+    private static func audioStream(
+        from streams: [YouTubeKit.Stream],
+        quality: AudioQuality
     ) -> YouTubeKit.Stream? {
 
-        streams.max {
-            ($0.videoResolution ?? 0) < ($1.videoResolution ?? 0)
-        }
+        let aac = streams.filterAudioOnly().filter { $0.audioCodec == .mp4a }
+        let bitrates = aac.map { $0.averageBitrate ?? $0.bitrate ?? 0 }
+        return TierSelection.audioIndex(bitrates: bitrates, quality: quality).map { aac[$0] }
     }
 
-    /// Streams at or below `cap`'s resolution, or every stream unfiltered
-    /// when `cap == .uncapped`. Shared by the progressive and video-only
-    /// pools in `downloadVariant`'s `.video` case so both respect the
-    /// same resolution cap.
-    private static func filteredByCap(
-        _ streams: [YouTubeKit.Stream],
-        cap: DownloadResolutionCap
-    ) -> [YouTubeKit.Stream] {
-        guard cap != .uncapped else { return streams }
-        return streams.filter {
-            guard let resolution = $0.videoResolution else { return false }
-            return resolution <= cap.rawValue
+    private static func videoStream(
+        from streams: [YouTubeKit.Stream],
+        quality: VideoQuality
+    ) -> YouTubeKit.Stream? {
+
+        let sized = streams.filter { $0.videoResolution != nil }
+        let options = sized.map {
+            TierSelection.Video(resolution: $0.videoResolution ?? 0, isHighFrameRate: isHighFrameRate($0))
         }
+        return TierSelection.videoIndex(options, quality: quality).map { sized[$0] }
+    }
+
+    /// YouTubeKit doesn't expose frame rate, so read the itag off the URL.
+    /// 298 and 299 are the 60 fps H.264 formats.
+    private static func isHighFrameRate(_ stream: YouTubeKit.Stream) -> Bool {
+        let items = URLComponents(url: stream.url, resolvingAgainstBaseURL: false)?.queryItems
+        let itag = items?.first { $0.name == "itag" }?.value
+        return itag == "298" || itag == "299"
     }
 
     private static func picked(
-        from stream: YouTubeKit.Stream
+        from stream: YouTubeKit.Stream,
+        videoID: String
     ) -> PickedVariant {
 
         PickedVariant(
             url: stream.url,
             codec: normalizedCodec(stream),
-            container: stream.fileExtension.rawValue
+            container: stream.fileExtension.rawValue,
+            resumeKey: resumeKey(for: stream, videoID: videoID)
         )
+    }
+
+    /// `xtags` separates dubbed tracks that share an itag; `lmt` changes if
+    /// YouTube re-encodes. `nil` (no resume) if the URL has no itag.
+    private static func resumeKey(
+        for stream: YouTubeKit.Stream,
+        videoID: String
+    ) -> String? {
+
+        let items = URLComponents(url: stream.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        func value(_ name: String) -> String { items.first { $0.name == name }?.value ?? "" }
+        guard !value("itag").isEmpty else { return nil }
+        let raw = [value("itag"), value("lmt"), value("xtags")].joined(separator: "-")
+        let safe = raw.map { $0.isLetter || $0.isNumber ? $0 : "-" }
+        return "\(videoID)_\(String(safe))"
     }
 
     /// Converts YouTubeKit's typed codec representation into the short

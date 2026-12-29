@@ -55,6 +55,15 @@ public struct MediaItem: Identifiable, Hashable, Sendable {
         }
     }
 
+    /// Which of `requested` still need fetching: no path recorded, or the
+    /// recorded file is no longer on disk.
+    public func missingKinds(from requested: Set<TrackKind>) -> Set<TrackKind> {
+        requested.filter { kind in
+            guard let url = fileURL(for: kind) else { return true }
+            return !FileManager.default.fileExists(atPath: url.path)
+        }
+    }
+
     // MARK: - Album/artist grouping
 
     /// Spotify album id when `album_meta` is Spotify-shaped; `nil` for

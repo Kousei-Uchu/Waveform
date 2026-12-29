@@ -171,6 +171,16 @@ public final class PlaybackQueue: ObservableObject {
         playOrder = order
     }
     
+    /// Swaps in a newer copy of a library item (for example after a track
+    /// was added to it) without touching the play order.
+    public func refreshLibraryItem(_ item: MediaItem) {
+        for index in entries.indices {
+            let entry = entries[index]
+            guard case .library(let old) = entry.playable, old.id == item.id else { continue }
+            entries[index] = QueueEntry(playable: .library(item), kind: entry.kind, id: entry.id)
+        }
+    }
+
     /// Replaces every remote queue entry backed by `source` with the supplied
     /// library item, preserving each entry's position and track kind.
     public func replaceRemote(matching source: MediaSource, with item: MediaItem) {

@@ -95,6 +95,60 @@ final class LibraryRoundTripTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: secondAudioURL.path))
     }
 
+    func testSecondWriteAddsMissingVideoAndKeepsID() throws {
+        let parentDir = makeTempDir()
+        let root = parentDir.appendingPathComponent("Library", isDirectory: true)
+        let library = LibraryStore(rootURL: root)
+        library.load()
+
+        let source = MediaSource(origin: "youtube", youtubeID: "yt-upgrade")
+        let audioURL = try makeTempFile(containing: "audio", in: parentDir)
+        let first = try library.addOrUpdate(LibraryWrite(
+            title: "Upgrade",
+            author: "Artist",
+            source: source,
+            audioFile: (url: audioURL, media: MediaFile(codec: "opus", container: "webm"))
+        ))
+        XCTAssertEqual(first.missingKinds(from: [.audio, .video]), [.video])
+
+        let videoURL = try makeTempFile(containing: "video", in: parentDir)
+        let second = try library.addOrUpdate(LibraryWrite(
+            title: "Upgrade",
+            author: "Artist",
+            source: source,
+            videoFile: (url: videoURL, media: MediaFile(codec: "h264", container: "mp4"))
+        ))
+
+        XCTAssertEqual(first.id, second.id)
+        XCTAssertEqual(second.info.mode, "both")
+
+        let reopened = LibraryStore(rootURL: root)
+        reopened.load()
+        XCTAssertEqual(reopened.items.count, 1)
+        XCTAssertTrue(reopened.items[0].missingKinds(from: [.audio, .video]).isEmpty)
+    }
+
+    func testSameTitleDifferentTracksDoNotOverwriteEachOther() throws {
+        let parentDir = makeTempDir()
+        let library = LibraryStore(rootURL: parentDir.appendingPathComponent("Library", isDirectory: true))
+        library.load()
+
+        var items: [MediaItem] = []
+        for (videoID, bytes) in [("yt-a", "one"), ("yt-b", "two")] {
+            let url = try makeTempFile(containing: bytes, in: parentDir)
+            items.append(try library.addOrUpdate(LibraryWrite(
+                title: "Same",
+                author: "Artist",
+                source: MediaSource(origin: "youtube", youtubeID: videoID),
+                audioFile: (url: url, media: MediaFile(codec: "opus", container: "webm"))
+            )))
+        }
+
+        let firstURL = try XCTUnwrap(items[0].audioFileURL)
+        XCTAssertNotEqual(firstURL, items[1].audioFileURL)
+        XCTAssertEqual(try Data(contentsOf: firstURL), Data("one".utf8))
+    }
+
     func testDistinctSourcesProduceDistinctEntries() throws {
         let parentDir = makeTempDir()
         let library = LibraryStore(rootURL: parentDir.appendingPathComponent("Library", isDirectory: true))

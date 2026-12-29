@@ -29,7 +29,7 @@ final class AcquireSettingsStore: ObservableObject {
     /// §8: when on, a low-confidence audio/video match (one that never
     /// cleared `Match.qualifies`'s score floor) is held back from the
     /// permanent library rather than silently downloaded — see
-    /// `DownloadManager.download(_:kinds:capOverride:forceKinds:)`.
+    /// `DownloadManager.download(_:kinds:forceKinds:)`.
     /// Off by default so existing behavior (always take the top-ranked
     /// candidate) is unchanged until someone opts in.
     @Published var conservativeMatching: Bool {

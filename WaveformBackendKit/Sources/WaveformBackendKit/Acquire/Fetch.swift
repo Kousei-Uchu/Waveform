@@ -51,8 +51,11 @@ public actor Fetch {
     private var progressHandler: (@Sendable (FetchProgress) -> Void)?
     private var continuation: CheckedContinuation<URL, Error>?
 
-    public init(variant: Resolve.PickedVariant) {
+    private let allowMetered: Bool
+
+    public init(variant: Resolve.PickedVariant, allowMetered: Bool = false) {
         self.variant = variant
+        self.allowMetered = allowMetered
     }
 
     /// Downloads to a fresh temp file (named with `variant.container`'s
@@ -61,7 +64,10 @@ public actor Fetch {
     public func run(onProgress: (@Sendable (FetchProgress) -> Void)? = nil) async throws -> URL {
         progressHandler = onProgress
         let delegate = FetchSessionDelegate(owner: self)
-        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+        let configuration = URLSessionConfiguration.default
+        configuration.allowsExpensiveNetworkAccess = allowMetered
+        configuration.allowsConstrainedNetworkAccess = allowMetered
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         self.session = session
 
         WFLog.fetch.debug("Starting download (\(self.variant.codec, privacy: .public)/\(self.variant.container, privacy: .public)).")
@@ -179,68 +185,62 @@ public actor Fetch {
 /// report a content length, or the file is too small for segmenting to
 /// help.
 ///
-/// No per-segment resume support yet — `pause()`/`resume()` semantics
-/// from `Fetch` don't carry over to segmented downloads; `cancel()` is
-/// outright, same as `Fetch.cancel()`.
+/// Ranged downloads resume through `ResumableDownloads`; the single-stream
+/// fallback does not.
 public actor SegmentedFetch {
     private let variant: Resolve.PickedVariant
     private let segmentCount: Int
     private let minimumBytesToSegment: Int64
 
+    private let allowMetered: Bool
     private var fallback: Fetch?
-    private var isCancelled = false
 
     public init(
         variant: Resolve.PickedVariant,
+        allowMetered: Bool = false,
         segmentCount: Int = 6,
         minimumBytesToSegment: Int64 = 1 * 1024 * 1024 // 8 MB
     ) {
         self.variant = variant
+        self.allowMetered = allowMetered
         self.segmentCount = max(1, segmentCount)
         self.minimumBytesToSegment = minimumBytesToSegment
     }
 
     public func run(onProgress: (@Sendable (FetchProgress) -> Void)? = nil) async throws -> URL {
-        guard let (totalBytes, supportsRanges) = try await probeRangeSupport(),
+        // Segmenting needs range support, and resuming needs a stable key.
+        guard let key = variant.resumeKey,
+              let (totalBytes, supportsRanges) = try await probeRangeSupport(),
               supportsRanges,
-              totalBytes >= minimumBytesToSegment,
-              segmentCount > 1 else {
-            WFLog.fetch.debug("Server doesn't support ranges (or file too small) — falling back to single-stream download.")
-            let single = Fetch(variant: variant)
+              totalBytes >= minimumBytesToSegment else {
+            WFLog.fetch.debug("Falling back to single-stream download.")
+            let single = Fetch(variant: variant, allowMetered: allowMetered)
             fallback = single
             return try await single.run(onProgress: onProgress)
         }
 
-        WFLog.fetch.debug("Range support confirmed (\(totalBytes) bytes, \(self.variant.codec, privacy: .public)/\(self.variant.container, privacy: .public)) — splitting into \(self.segmentCount) segments.")
-
-        let ranges = byteRanges(totalBytes: totalBytes, segmentCount: segmentCount)
-        let destination = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString)
-            .appendingPathExtension(variant.container)
-
-        FileManager.default.createFile(atPath: destination.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: destination)
-        defer { try? handle.close() }
-
-        let progress = SegmentedProgressTracker(totalBytes: totalBytes)
-        let start = Date()
-
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            for range in ranges {
-                group.addTask {
-                    try await self.downloadSegment(range: range, into: handle, progress: progress, onProgress: onProgress)
-                }
+        let request = makeRequest()
+        return try await ResumableDownloads.shared.file(
+            key: key,
+            fileExtension: variant.container,
+            total: totalBytes,
+            concurrency: segmentCount,
+            onProgress: onProgress
+        ) { start, end in
+            var ranged = request
+            ranged.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+            let (data, response) = try await URLSession.shared.data(for: ranged)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 206 else {
+                throw URLError(.badServerResponse)
             }
-            try await group.waitForAll()
+            return data
         }
-
-        if isCancelled { throw FetchError.cancelled }
-        WFLog.fetch.debug("Segmented download finished (\(self.variant.codec, privacy: .public)/\(self.variant.container, privacy: .public)) in \(Date().timeIntervalSince(start), format: .fixed(precision: 1))s.")
-        return destination
     }
 
     public func cancel() async {
-        isCancelled = true
+        if let key = variant.resumeKey {
+            await ResumableDownloads.shared.cancel(key: key)
+        }
         await fallback?.cancel()
     }
 
@@ -253,62 +253,21 @@ public actor SegmentedFetch {
 
     // MARK: - Private
 
-    private func downloadSegment(
-        range: ByteRange,
-        into handle: FileHandle,
-        progress: SegmentedProgressTracker,
-        onProgress: (@Sendable (FetchProgress) -> Void)?
-    ) async throws {
+    private func makeRequest() -> URLRequest {
         var request = URLRequest(url: variant.url)
-        request.setValue("bytes=\(range.start)-\(range.end)", forHTTPHeaderField: "Range")
-
-        // One shot per segment rather than iterating byte-by-byte:
-        // `bytes(for:)`'s `AsyncSequence` awaits per single byte, and
-        // Swift concurrency's per-iteration overhead at that granularity
-        // dwarfs the actual network transfer time — segmenting into 4
-        // connections was still bottlenecked on that loop, not the CDN.
-        // A ~15-25MB chunk held briefly in memory is a non-issue; this is
-        // 1/N of the file, not the whole thing.
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 206 else {
-            throw FetchError.noResumeData // server ignored the Range request — caller should retry unsegmented
-        }
-
-        try await write(data, at: range.start, to: handle)
-        if isCancelled { throw FetchError.cancelled }
-        await progress.add(bytesWritten: Int64(data.count), report: onProgress)
-    }
-
-    private func write(_ data: Data, at offset: Int64, to handle: FileHandle) async throws {
-        try handle.seek(toOffset: UInt64(offset))
-        try handle.write(contentsOf: data)
-    }
-
-    private struct ByteRange {
-        let start: Int64
-        let end: Int64
-    }
-
-    private func byteRanges(totalBytes: Int64, segmentCount: Int) -> [ByteRange] {
-        let chunkSize = totalBytes / Int64(segmentCount)
-        var ranges: [ByteRange] = []
-        var start: Int64 = 0
-        for i in 0..<segmentCount {
-            let end = (i == segmentCount - 1) ? totalBytes - 1 : start + chunkSize - 1
-            ranges.append(ByteRange(start: start, end: end))
-            start = end + 1
-        }
-        return ranges
+        request.allowsExpensiveNetworkAccess = allowMetered
+        request.allowsConstrainedNetworkAccess = allowMetered
+        return request
     }
 
     /// A HEAD request checks both the total size and whether the server
     /// actually honors `Range` (via `Accept-Ranges: bytes`) before
     /// committing to segmented downloading — some CDNs report a length
-    /// but silently ignore Range headers, which `downloadSegment` also
-    /// detects per-segment (status 206 vs 200) as a second line of
+    /// but silently ignore Range headers, which the range loader also
+    /// detects per-chunk (status 206 vs 200) as a second line of
     /// defense.
     private func probeRangeSupport() async throws -> (totalBytes: Int64, supportsRanges: Bool)? {
-        var request = URLRequest(url: variant.url)
+        var request = makeRequest()
         request.httpMethod = "HEAD"
         let (_, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse,
@@ -316,20 +275,6 @@ public actor SegmentedFetch {
               let totalBytes = Int64(lengthString) else { return nil }
         let acceptsRanges = http.value(forHTTPHeaderField: "Accept-Ranges") == "bytes"
         return (totalBytes, acceptsRanges)
-    }
-}
-
-private actor SegmentedProgressTracker {
-    private let totalBytes: Int64
-    private var bytesWritten: Int64 = 0
-
-    init(totalBytes: Int64) {
-        self.totalBytes = totalBytes
-    }
-
-    func add(bytesWritten delta: Int64, report: (@Sendable (FetchProgress) -> Void)?) {
-        bytesWritten += delta
-        report?(FetchProgress(bytesWritten: bytesWritten, totalBytes: totalBytes))
     }
 }
 
@@ -392,7 +337,10 @@ public actor AdaptiveFetch {
     private var videoFetch: SegmentedFetch?
     private var audioFetch: SegmentedFetch?
 
-    public init(video: Resolve.PickedVariant, audio: Resolve.PickedVariant) {
+    private let allowMetered: Bool
+
+    public init(video: Resolve.PickedVariant, audio: Resolve.PickedVariant, allowMetered: Bool = false) {
+        self.allowMetered = allowMetered
         self.video = video
         self.audio = audio
     }
@@ -406,8 +354,8 @@ public actor AdaptiveFetch {
     public func run(
         onProgress: (@Sendable (FetchProgress) -> Void)? = nil
     ) async throws -> URL {
-        let videoFetch = SegmentedFetch(variant: video)
-        let audioFetch = SegmentedFetch(variant: audio)
+        let videoFetch = SegmentedFetch(variant: video, allowMetered: allowMetered)
+        let audioFetch = SegmentedFetch(variant: audio, allowMetered: allowMetered)
         self.videoFetch = videoFetch
         self.audioFetch = audioFetch
 
@@ -429,8 +377,7 @@ public actor AdaptiveFetch {
         return try await Mux.mux(videoURL: videoFile, audioURL: audioFile)
     }
 
-    /// Cancels both halves outright — no resume data kept for either
-    /// (segmented downloads don't support resume yet regardless).
+    /// Cancels both halves. Completed chunks stay cached for a later retry.
     public func cancel() async {
         await videoFetch?.cancel()
         await audioFetch?.cancel()

@@ -1,24 +1,5 @@
 import Foundation
 
-/// A resolution ceiling applied when picking which stream variant to
-/// download (§4) — a selection filter over what YouTube offers, not a
-/// transcode. `.uncapped` always takes the best available variant.
-public enum DownloadResolutionCap: Int, Codable, Sendable, CaseIterable, Identifiable {
-    case p480 = 480
-    case p720 = 720
-    case p1080 = 1080
-    case uncapped = 0
-
-    public var id: Int { rawValue }
-
-    public var label: String {
-        switch self {
-        case .uncapped: "No cap"
-        default: "\(rawValue)p"
-        }
-    }
-}
-
 /// User-facing playback + download/encode settings. Owned separately from
 /// `MediaPlayerController` so a settings screen can bind to it directly
 /// without needing the whole player.
@@ -33,12 +14,24 @@ public final class PlaybackSettingsStore: ObservableObject {
         didSet { UserDefaults.standard.set(crossfadeDuration, forKey: Keys.crossfade) }
     }
 
-    /// Default resolution ceiling applied when resolving a variant to
-    /// download (§4) — overridable per-download from the Search & Download
-    /// screen. Downloads themselves are always stream-copied (§3); this
-    /// only narrows which source stream gets picked, it never transcodes.
-    @Published public var downloadResolutionCap: DownloadResolutionCap {
-        didSet { UserDefaults.standard.set(downloadResolutionCap.rawValue, forKey: Keys.resolutionCap) }
+    /// Which streams to download. A selection among what YouTube offers,
+    /// never a transcode.
+    @Published public var audioQuality: AudioQuality {
+        didSet { UserDefaults.standard.set(audioQuality.rawValue, forKey: Keys.audioQuality) }
+    }
+
+    @Published public var videoQuality: VideoQuality {
+        didSet { UserDefaults.standard.set(videoQuality.rawValue, forKey: Keys.videoQuality) }
+    }
+
+    /// Off by default: no downloads on mobile data, hotspots or in Low Data Mode.
+    @Published public var allowMeteredDownloads: Bool {
+        didSet { UserDefaults.standard.set(allowMeteredDownloads, forKey: Keys.allowMetered) }
+    }
+
+    /// Opt-in while it's new: `AVPlayer` for local MP4/M4A files.
+    @Published public var useNativePlayer: Bool {
+        didSet { UserDefaults.standard.set(useNativePlayer, forKey: Keys.useNativePlayer) }
     }
 
     // MARK: - Shrink (§3) — only consulted when the user explicitly taps
@@ -58,6 +51,10 @@ public final class PlaybackSettingsStore: ObservableObject {
         static let normalize = "waveformbackendkit.normalizeVolume"
         static let crossfade = "waveformbackendkit.crossfadeDuration"
         static let resolutionCap = "waveformbackendkit.downloadResolutionCap"
+        static let audioQuality = "waveformbackendkit.audioQuality"
+        static let videoQuality = "waveformbackendkit.videoQuality"
+        static let useNativePlayer = "waveformbackendkit.useNativePlayer"
+        static let allowMetered = "waveformbackendkit.allowMeteredDownloads"
         static let av1CRF = "waveformbackendkit.shrinkAV1CRF"
         static let av1Preset = "waveformbackendkit.shrinkAV1Preset"
         static let opusBitrate = "waveformbackendkit.shrinkOpusBitrateKbps"
@@ -67,7 +64,16 @@ public final class PlaybackSettingsStore: ObservableObject {
         self.normalizeVolume = userDefaults.bool(forKey: Keys.normalize)
         self.crossfadeDuration = (userDefaults.object(forKey: Keys.crossfade) as? TimeInterval) ?? 0
         let storedCap = userDefaults.object(forKey: Keys.resolutionCap) as? Int
-        self.downloadResolutionCap = storedCap.flatMap(DownloadResolutionCap.init(rawValue:)) ?? .p1080
+        let migrated: VideoQuality = switch storedCap {
+        case 480: .pocket
+        case 720: .compact
+        case 0: .high
+        default: .balanced
+        }
+        self.videoQuality = userDefaults.string(forKey: Keys.videoQuality).flatMap(VideoQuality.init(rawValue:)) ?? migrated
+        self.audioQuality = userDefaults.string(forKey: Keys.audioQuality).flatMap(AudioQuality.init(rawValue:)) ?? .balanced
+        self.useNativePlayer = userDefaults.bool(forKey: Keys.useNativePlayer)
+        self.allowMeteredDownloads = userDefaults.bool(forKey: Keys.allowMetered)
         self.shrinkAV1CRF = (userDefaults.object(forKey: Keys.av1CRF) as? Int) ?? 32
         self.shrinkAV1Preset = (userDefaults.object(forKey: Keys.av1Preset) as? Int) ?? 8
         self.shrinkOpusBitrateKbps = (userDefaults.object(forKey: Keys.opusBitrate) as? Int) ?? 128

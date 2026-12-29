@@ -84,6 +84,8 @@ public struct MediaInfoDocument: Codable, Hashable, Sendable {
     /// at all yet.
     public var audioMedia: MediaFile?
     public var videoMedia: MediaFile?
+    /// Why video was deliberately not downloaded. `nil` if it wasn't skipped.
+    public var videoSkipReason: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -99,6 +101,7 @@ public struct MediaInfoDocument: Codable, Hashable, Sendable {
         case mode
         case audioMedia = "audio_media"
         case videoMedia = "video_media"
+        case videoSkipReason = "video_skip_reason"
     }
 
     public init(
@@ -114,7 +117,8 @@ public struct MediaInfoDocument: Codable, Hashable, Sendable {
         packedAt: String,
         mode: String,
         audioMedia: MediaFile? = nil,
-        videoMedia: MediaFile? = nil
+        videoMedia: MediaFile? = nil,
+        videoSkipReason: String? = nil
     ) {
         self.id = id
         self.itemTitle = itemTitle
@@ -129,6 +133,7 @@ public struct MediaInfoDocument: Codable, Hashable, Sendable {
         self.mode = mode
         self.audioMedia = audioMedia
         self.videoMedia = videoMedia
+        self.videoSkipReason = videoSkipReason
     }
 
     public var durationSeconds: TimeInterval {

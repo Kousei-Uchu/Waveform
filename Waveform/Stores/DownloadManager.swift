@@ -69,15 +69,25 @@ final class DownloadManager: ObservableObject {
     /// reflected immediately (§5), and `LibraryStore.existingItem` is
     /// already cheap (an in-memory scan, no disk/network access).
     func isDownloaded(_ ref: RemoteRef) -> Bool {
-        library.existingItem(matching: ref.source) != nil
+        guard let item = library.existingItem(matching: ref.source) else { return false }
+        var kinds = downloadable(ref.availableKinds, for: ref)
+        if item.info.videoSkipReason != nil, ref.availableKinds.contains(.audio) {
+            kinds.remove(.video)
+        }
+        return item.missingKinds(from: kinds).isEmpty
+    }
+
+    /// Drops video under the Audio Only tier, unless video is all there is.
+    private func downloadable(_ kinds: Set<TrackKind>, for ref: RemoteRef) -> Set<TrackKind> {
+        guard settings.videoQuality == .audioOnly, ref.availableKinds.contains(.audio) else { return kinds }
+        return kinds.subtracting([.video])
     }
 
     /// Resolves → fetches → writes `ref` into the permanent library
     /// (§3/§4). `kinds` is usually `ref.availableKinds` (download
     /// everything on offer) but callers can ask for just `.audio`, e.g. a
     /// "Download" tap on an audio-only currently-streaming track.
-    /// `capOverride` is the per-download "Quality" option (§4); `nil`
-    /// falls back to the Settings-level default.
+    /// Quality tiers come from Settings.
     ///
     /// `forceKinds` bypasses Conservative Matching's confidence check for
     /// the listed kinds — how a caller re-invokes `download` after the
@@ -88,17 +98,22 @@ final class DownloadManager: ObservableObject {
     func download(
         _ ref: RemoteRef,
         kinds: Set<TrackKind>,
-        capOverride: DownloadResolutionCap? = nil,
         forceKinds: Set<TrackKind> = []
     ) async -> MediaItem? {
-        if let existing = library.existingItem(matching: ref.source) {
-            states[ref.id] = .done
-            confidenceIssues[ref.id] = nil
-            queue.replaceRemote(matching: ref.source, with: existing)
-            return existing
+        var wanted = downloadable(kinds.intersection(ref.availableKinds), for: ref)
+        let existing = library.existingItem(matching: ref.source)
+        if let existing {
+            if existing.info.videoSkipReason != nil, !forceKinds.contains(.video), ref.availableKinds.contains(.audio) {
+                wanted.remove(.video)
+            }
+            wanted = existing.missingKinds(from: wanted)
+            if wanted.isEmpty {
+                states[ref.id] = .done
+                confidenceIssues[ref.id] = nil
+                queue.replaceRemote(matching: ref.source, with: existing)
+                return existing
+            }
         }
-
-        var wanted = kinds.intersection(ref.availableKinds)
         guard !wanted.isEmpty else {
             states[ref.id] = .failed("Nothing to download.")
             return nil
@@ -153,7 +168,30 @@ final class DownloadManager: ObservableObject {
         }
 
         states[ref.id] = .downloading(nil)
-        let cap = capOverride ?? settings.downloadResolutionCap
+
+        // Skip still-image videos, but only when there's audio to fall back
+        // on and the person hasn't asked for the video anyway.
+        var skipReason: StaticVideoCheck.Reason?
+        let hasAudio = wanted.contains(.audio) || existing?.audioFileURL != nil
+        if wanted.contains(.video), hasAudio, !forceKinds.contains(.video) {
+            let target = resolvedVideoRef ?? ref
+            if let videoID = target.source.youtubeID ?? (target.id.hasPrefix("youtube:") ? String(target.id.dropFirst(8)) : nil) {
+                skipReason = await StaticVideoCheck.reason(
+                    videoID: videoID,
+                    channel: target.author,
+                    coverURL: ref.thumbnailURL,
+                    allowMetered: settings.allowMeteredDownloads
+                )
+            }
+            if skipReason != nil {
+                wanted.remove(.video)
+                confidenceIssues[ref.id] = ConfidenceIssue(
+                    kind: .video,
+                    message: "This looks like a still-image video, so only the audio was downloaded."
+                )
+            }
+        }
+
         let progressCombiner = TrackDownloadProgressCombiner()
 
         do {
@@ -169,11 +207,23 @@ final class DownloadManager: ObservableObject {
             // callback fired most recently would stomp the other's
             // progress, making the bar flicker between two unrelated
             // fractions instead of showing one coherent combined value.
-            async let audioResult = fetchAudioIfWanted(ref, wanted: wanted, progress: progressCombiner)
-            async let videoResult = fetchVideoIfWanted(ref, wanted: wanted, cap: cap, progress: progressCombiner, preresolvedVideoRef: resolvedVideoRef)
-            let (audioFile, videoFile) = try await (audioResult, videoResult)
+            async let audioLeg = audioOutcome(ref, wanted: wanted, progress: progressCombiner)
+            async let videoLeg = videoOutcome(ref, wanted: wanted, progress: progressCombiner, preresolvedVideoRef: resolvedVideoRef)
+            let outcomes = await (audio: audioLeg, video: videoLeg)
 
-            let artworkFile = await downloadArtwork(ref.thumbnailURL)
+            // Keep whichever track arrived, so a retry only fetches the
+            // one that failed.
+            let audioFile = (try? outcomes.audio.get()) ?? nil
+            let videoFile = (try? outcomes.video.get()) ?? nil
+            var failure: Error?
+            if case .failure(let error) = outcomes.audio { failure = error }
+            if case .failure(let error) = outcomes.video { failure = error }
+            if let failure, audioFile == nil, videoFile == nil { throw failure }
+
+            var artworkFile: URL?
+            if existing?.artworkFileURL == nil {
+                artworkFile = await downloadArtwork(ref.thumbnailURL)
+            }
 
             let write = LibraryWrite(
                 title: ref.title,
@@ -181,21 +231,35 @@ final class DownloadManager: ObservableObject {
                 durationMS: ref.duration > 0 ? ref.duration * 1000 : nil,
                 source: ref.source,
                 match: MediaMatch(
-                    audio: wanted.contains(.audio) ? ref.matchNote : nil,
+                    audio: audioFile != nil ? ref.matchNote : nil,
                     // A distinct video match reports its own `MatchNote`;
                     // reusing the audio upload for video reports the
                     // audio's note too, since that's genuinely what was
                     // matched against for the video file in that case.
-                    video: wanted.contains(.video) ? (resolvedVideoRef?.matchNote ?? ref.matchNote) : nil
+                    video: videoFile != nil ? (resolvedVideoRef?.matchNote ?? ref.matchNote) : nil
                 ),
                 albumMeta: ref.albumMeta,
                 authorMeta: ref.authorMeta,
                 audioFile: audioFile,
                 videoFile: videoFile,
-                artworkFile: artworkFile
+                artworkFile: artworkFile,
+                videoSkipReason: skipReason?.rawValue
             )
             let item = try library.addOrUpdate(write)
+            queue.refreshLibraryItem(item)
+            // Work out the theme now, so playback doesn't have to.
+            if let artworkURL = item.artworkFileURL, let image = PlatformImage(contentsOfFile: artworkURL.path) {
+                PaletteStore.shared.load(itemID: Playable.library(item).id, image: image)
+            }
+            if let failure {
+                states[ref.id] = .failed(message(for: failure))
+                return item
+            }
             states[ref.id] = .done
+            let videoIDs = [ref.id, resolvedVideoRef?.id].compactMap { id in
+                id?.replacingOccurrences(of: "youtube:", with: "")
+            }
+            await ResumableDownloads.shared.discard(videoIDs: videoIDs)
             // §4's "playback prefers the local copy automatically": if
             // this track (or another slot referencing the same source)
             // is sitting in the queue as `.remote`, swap it to `.library`
@@ -204,7 +268,7 @@ final class DownloadManager: ObservableObject {
             return item
         } catch {
             WFLog.download.error("Download of \"\(ref.title, privacy: .public)\" (\(ref.id, privacy: .public)) failed: \(error.localizedDescription, privacy: .public)")
-            states[ref.id] = .failed(error.localizedDescription)
+            states[ref.id] = .failed(message(for: error))
             return nil
         }
     }
@@ -253,7 +317,32 @@ final class DownloadManager: ObservableObject {
         return videoRef
     }
 
-    /// Resolves+downloads the audio half of `download(_:kinds:capOverride:)`,
+    private func audioOutcome(
+        _ ref: RemoteRef,
+        wanted: Set<TrackKind>,
+        progress: TrackDownloadProgressCombiner
+    ) async -> Result<(url: URL, media: MediaFile)?, Error> {
+        do {
+            return .success(try await fetchAudioIfWanted(ref, wanted: wanted, progress: progress))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private func videoOutcome(
+        _ ref: RemoteRef,
+        wanted: Set<TrackKind>,
+        progress: TrackDownloadProgressCombiner,
+        preresolvedVideoRef: RemoteRef?
+    ) async -> Result<(url: URL, media: MediaFile)?, Error> {
+        do {
+            return .success(try await fetchVideoIfWanted(ref, wanted: wanted, progress: progress, preresolvedVideoRef: preresolvedVideoRef))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    /// Resolves+downloads the audio half of `download(_:kinds:forceKinds:)`,
     /// or `nil` if audio wasn't requested. Audio is never resolution-capped
     /// (§4), so `cap` is always `nil` here.
     private func fetchAudioIfWanted(
@@ -262,12 +351,12 @@ final class DownloadManager: ObservableObject {
         progress: TrackDownloadProgressCombiner
     ) async throws -> (url: URL, media: MediaFile)? {
         guard wanted.contains(.audio) else { return nil }
-        return try await fetchVariant(for: ref, kind: .audio, cap: nil, progressKey: ref.id, progressRole: .audio, progress: progress)
+        return try await fetchVariant(for: ref, kind: .audio, progressKey: ref.id, progressRole: .audio, progress: progress)
     }
 
-    /// Resolves+downloads the video half of `download(_:kinds:capOverride:)`,
+    /// Resolves+downloads the video half of `download(_:kinds:forceKinds:)`,
     /// or `nil` if video wasn't requested. `preresolvedVideoRef` is
-    /// whatever `download(_:kinds:capOverride:forceKinds:)` already
+    /// whatever `download(_:kinds:forceKinds:)` already
     /// learned from `resolveVideoSource(for:)` while deciding Conservative
     /// Matching — passed through here so the video source isn't matched
     /// a second time; `nil` there means "no distinct video found," same
@@ -276,16 +365,15 @@ final class DownloadManager: ObservableObject {
     private func fetchVideoIfWanted(
         _ ref: RemoteRef,
         wanted: Set<TrackKind>,
-        cap: DownloadResolutionCap?,
         progress: TrackDownloadProgressCombiner,
         preresolvedVideoRef: RemoteRef?
     ) async throws -> (url: URL, media: MediaFile)? {
         guard wanted.contains(.video) else { return nil }
         let videoRef = preresolvedVideoRef ?? ref
-        return try await fetchVariant(for: videoRef, kind: .video, cap: cap, progressKey: ref.id, progressRole: .video, progress: progress)
+        return try await fetchVariant(for: videoRef, kind: .video, progressKey: ref.id, progressRole: .video, progress: progress)
     }
 
-    /// Same resolve→fetch pair `download(_:kinds:capOverride:)` uses per
+    /// Same resolve→fetch pair `download(_:kinds:forceKinds:)` uses per
     /// kind, factored out so audio (never capped, §4) and video (capped)
     /// share the progress-reporting/`MediaFile`-building plumbing.
     ///
@@ -309,40 +397,55 @@ final class DownloadManager: ObservableObject {
     private func fetchVariant(
         for ref: RemoteRef,
         kind: TrackKind,
-        cap: DownloadResolutionCap?,
         progressKey: String,
         progressRole: TrackDownloadProgressCombiner.Role,
         progress: TrackDownloadProgressCombiner
     ) async throws -> (url: URL, media: MediaFile) {
-        let plan = try await Resolve.downloadPlan(for: ref, kind: kind, cap: cap ?? .uncapped)
-        let capLabel = (cap != nil && cap != .uncapped) ? cap?.label : nil
+        let plan = try await Resolve.downloadPlan(
+            for: ref,
+            kind: kind,
+            audioQuality: settings.audioQuality,
+            videoQuality: settings.videoQuality
+        )
+        let tierLabel = kind == .video ? settings.videoQuality.title : settings.audioQuality.title
+        let allowMetered = settings.allowMeteredDownloads
 
         switch plan {
         case .single(let variant):
-            let fetch = SegmentedFetch(variant: variant)
+            let fetch = SegmentedFetch(variant: variant, allowMetered: allowMetered)
             let url = try await fetch.run { fetchProgress in
                 Task { await progress.update(role: progressRole, progress: fetchProgress) { combined in
                     Task { @MainActor [weak self] in self?.states[progressKey] = .downloading(combined) }
                 } }
             }
-            let media = await fetch.mediaFile(downloadCap: capLabel)
+            let media = await fetch.mediaFile(downloadCap: tierLabel)
             return (url, media)
 
         case .adaptive(let video, let audio):
-            let adaptiveFetch = AdaptiveFetch(video: video, audio: audio)
+            let adaptiveFetch = AdaptiveFetch(video: video, audio: audio, allowMetered: allowMetered)
             let url = try await adaptiveFetch.run { fetchProgress in
                 Task { await progress.update(role: progressRole, progress: fetchProgress) { combined in
                     Task { @MainActor [weak self] in self?.states[progressKey] = .downloading(combined) }
                 } }
             }
-            let media = await adaptiveFetch.mediaFile(downloadCap: capLabel)
+            let media = await adaptiveFetch.mediaFile(downloadCap: tierLabel)
             return (url, media)
         }
     }
 
+    private func message(for error: Error) -> String {
+        if (error as? URLError)?.networkUnavailableReason != nil {
+            return "Waiting for Wi-Fi. To download now, allow metered downloads in Settings."
+        }
+        return error.localizedDescription
+    }
+
     private func downloadArtwork(_ url: URL?) async -> URL? {
         guard let url else { return nil }
-        guard let (data, _) = try? await URLSession.shared.data(from: url) else { return nil }
+        var request = URLRequest(url: url)
+        request.allowsExpensiveNetworkAccess = settings.allowMeteredDownloads
+        request.allowsConstrainedNetworkAccess = settings.allowMeteredDownloads
+        guard let (data, _) = try? await URLSession.shared.data(for: request) else { return nil }
         let destination = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
             .appendingPathExtension("jpg")

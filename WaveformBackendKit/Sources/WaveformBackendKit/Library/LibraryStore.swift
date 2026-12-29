@@ -32,6 +32,7 @@ public struct LibraryWrite: Sendable {
     /// Local temp-file URL for artwork, if any — content-hashed into
     /// `Artwork/{sha256}.jpg` (§5/§6), deduped against what's already there.
     public var artworkFile: URL?
+    public var videoSkipReason: String?
 
     public init(
         title: String,
@@ -43,7 +44,8 @@ public struct LibraryWrite: Sendable {
         authorMeta: [String: JSONValue] = [:],
         audioFile: (url: URL, media: MediaFile)? = nil,
         videoFile: (url: URL, media: MediaFile)? = nil,
-        artworkFile: URL? = nil
+        artworkFile: URL? = nil,
+        videoSkipReason: String? = nil
     ) {
         self.title = title
         self.author = author
@@ -55,6 +57,7 @@ public struct LibraryWrite: Sendable {
         self.audioFile = audioFile
         self.videoFile = videoFile
         self.artworkFile = artworkFile
+        self.videoSkipReason = videoSkipReason
     }
 }
 
@@ -106,6 +109,20 @@ public final class LibraryStore: ObservableObject {
         rebuildItems()
     }
 
+    /// Copies the library into a SwiftData store, reads it back and compares.
+    /// `library.json` is only read. Returns the number of tracks verified.
+    public func checkDatabaseMigration() throws -> Int {
+        guard lastError == nil else { throw LibraryError.decodeFailed("library.json didn't load cleanly.") }
+        let url = rootURL.appendingPathComponent("library.store")
+        try LibraryDatabase(url: url).replaceAll(documents)
+        let restored = try LibraryDatabase(url: url).documents()
+        guard restored == documents else {
+            let lost = zip(documents, restored).filter { $0 != $1 }.count + abs(documents.count - restored.count)
+            throw LibraryError.writeFailed("\(lost) tracks didn't match after migration.")
+        }
+        return restored.count
+    }
+
     // MARK: - Dedup (§5)
 
     /// Source-ID-first dedup: looks for an existing entry that matches
@@ -129,8 +146,8 @@ public final class LibraryStore: ObservableObject {
     /// end up with two entries for the same track.
     @discardableResult
     public func addOrUpdate(_ write: LibraryWrite) throws -> MediaItem {
-        if let existing = existingItem(matching: write.source) {
-            return existing
+        if let index = documents.firstIndex(where: { $0.source.matchesSameTrack(as: write.source) }) {
+            return try merge(write, intoDocumentAt: index)
         }
 
         let id = UUID()
@@ -141,13 +158,13 @@ public final class LibraryStore: ObservableObject {
         var videoMedia: MediaFile?
 
         if let audio = write.audioFile {
-            let filename = "\(slugBase).\(audio.media.container)"
+            let filename = availablePath(slugBase, audio.media.container, in: audioDirectory, id: id)
             try moveFile(from: audio.url, into: audioDirectory, relativePath: filename)
             paths.audio = filename
             audioMedia = audio.media
         }
         if let video = write.videoFile {
-            let filename = "\(slugBase).\(video.media.container)"
+            let filename = availablePath(slugBase, video.media.container, in: videoDirectory, id: id)
             try moveFile(from: video.url, into: videoDirectory, relativePath: filename)
             paths.video = filename
             videoMedia = video.media
@@ -156,13 +173,6 @@ public final class LibraryStore: ObservableObject {
             if let relativeArtworkPath = try storeArtworkDeduped(artworkURL) {
                 paths.assets = [relativeArtworkPath]
             }
-        }
-
-        let mode: String
-        switch (paths.audio != nil, paths.video != nil) {
-        case (true, true): mode = "both"
-        case (false, true): mode = "video"
-        default: mode = "audio"
         }
 
         let doc = MediaInfoDocument(
@@ -176,14 +186,78 @@ public final class LibraryStore: ObservableObject {
             durationMS: write.durationMS,
             match: write.match,
             packedAt: ISO8601DateFormatter().string(from: Date()),
-            mode: mode,
+            mode: Self.mode(for: paths),
             audioMedia: audioMedia,
-            videoMedia: videoMedia
+            videoMedia: videoMedia,
+            videoSkipReason: write.videoSkipReason
         )
         documents.append(doc)
         try persist()
         rebuildItems()
         return makeItem(from: doc)
+    }
+
+    /// Adds whatever `write` has that the existing entry lacks. Tracks
+    /// already on disk are kept, and their temp files are left untouched.
+    /// The entry's `id` never changes, so playlists keep working.
+    private func merge(_ write: LibraryWrite, intoDocumentAt index: Int) throws -> MediaItem {
+        var doc = documents[index]
+        let missing = makeItem(from: doc).missingKinds(from: Set(TrackKind.allCases))
+        let slugBase = "\(Slug.make(doc.itemAuthor))/\(Slug.make(doc.itemTitle))"
+        var changed = false
+
+        if missing.contains(.audio), let audio = write.audioFile {
+            let filename = availablePath(slugBase, audio.media.container, in: audioDirectory, id: doc.id)
+            try moveFile(from: audio.url, into: audioDirectory, relativePath: filename)
+            doc.paths.audio = filename
+            doc.audioMedia = audio.media
+            doc.match.audio = write.match.audio
+            changed = true
+        }
+        if missing.contains(.video), let video = write.videoFile {
+            let filename = availablePath(slugBase, video.media.container, in: videoDirectory, id: doc.id)
+            try moveFile(from: video.url, into: videoDirectory, relativePath: filename)
+            doc.paths.video = filename
+            doc.videoMedia = video.media
+            doc.match.video = write.match.video
+            changed = true
+        }
+        if doc.paths.assets.isEmpty, let artworkURL = write.artworkFile,
+           let relativeArtworkPath = try storeArtworkDeduped(artworkURL) {
+            doc.paths.assets = [relativeArtworkPath]
+            changed = true
+        }
+
+        let skipReason = doc.paths.video == nil ? (write.videoSkipReason ?? doc.videoSkipReason) : nil
+        if skipReason != doc.videoSkipReason {
+            doc.videoSkipReason = skipReason
+            changed = true
+        }
+
+        guard changed else { return makeItem(from: doc) }
+        doc.mode = Self.mode(for: doc.paths)
+        documents[index] = doc
+        try persist()
+        rebuildItems()
+        return makeItem(from: doc)
+    }
+
+    private static func mode(for paths: MediaPaths) -> String {
+        switch (paths.audio != nil, paths.video != nil) {
+        case (true, true): "both"
+        case (false, true): "video"
+        default: "audio"
+        }
+    }
+
+    /// Two different tracks can share an artist and title. Never let one
+    /// overwrite the other's file.
+    private func availablePath(_ slugBase: String, _ ext: String, in directory: URL, id: UUID) -> String {
+        let plain = "\(slugBase).\(ext)"
+        guard FileManager.default.fileExists(atPath: directory.appendingPathComponent(plain).path) else {
+            return plain
+        }
+        return "\(slugBase)-\(id.uuidString.prefix(8)).\(ext)"
     }
 
     /// Rewrites a single item's on-disk file for `kind` in place (used by

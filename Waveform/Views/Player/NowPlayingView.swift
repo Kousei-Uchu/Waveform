@@ -156,11 +156,16 @@ struct NowPlayingView: View {
     /// work identically either way.
     @ViewBuilder
     private func mediaSurface(for entry: QueueEntry) -> some View {
-        if entry.kind == .video, player.currentKind == .video {
+        if entry.kind == .video, player.currentKind == .video, !player.videoUnavailable {
             PlaybackVideoView(contentView: player.videoRenderView)
                 .aspectRatio(16 / 9, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 16))
         } else {
+            if entry.kind == .video, player.videoUnavailable {
+                Text("Video is not available for this track")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             ArtworkView(playable: entry.playable, cornerRadius: 16)
                 // Decorative here — the title/author below already say what
                 // this is, so VoiceOver shouldn't announce it separately.
@@ -183,7 +188,6 @@ struct NowPlayingView: View {
                             await downloads.download(
                                 ref,
                                 kinds: ref.availableKinds,
-                                capOverride: playbackSettings.downloadResolutionCap,
                                 forceKinds: ref.availableKinds
                             )
                         }
@@ -201,7 +205,7 @@ struct NowPlayingView: View {
         switch downloads.state(for: ref) {
         case .idle:
             Button {
-                Task { await downloads.download(ref, kinds: ref.availableKinds, capOverride: playbackSettings.downloadResolutionCap) }
+                Task { await downloads.download(ref, kinds: ref.availableKinds) }
             } label: {
                 Label("Download", systemImage: "arrow.down.circle")
             }
@@ -225,7 +229,7 @@ struct NowPlayingView: View {
         case .failed(let message):
             VStack(spacing: 4) {
                 Button {
-                    Task { await downloads.download(ref, kinds: ref.availableKinds, capOverride: playbackSettings.downloadResolutionCap) }
+                    Task { await downloads.download(ref, kinds: ref.availableKinds) }
                 } label: {
                     Label("Retry Download", systemImage: "exclamationmark.arrow.circlepath")
                 }

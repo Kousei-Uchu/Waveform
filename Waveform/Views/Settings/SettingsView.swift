@@ -21,6 +21,8 @@ struct SettingsView: View {
     @State private var showingFolderImporter = false
     #endif
 
+    @State private var migrationResult: String?
+
     private let crossfadeOptions: [TimeInterval] = [0, 3, 6, 10]
 
     /// Shared glass panel used as each Section's `listRowBackground` so
@@ -71,6 +73,19 @@ struct SettingsView: View {
     private var librarySection: some View {
         Section {
             LabeledContent("Folder", value: vaultStore.libraryRootURL.lastPathComponent)
+            Button("Check Database Migration") {
+                do {
+                    let count = try library.checkDatabaseMigration()
+                    migrationResult = "Passed: \(count) tracks match."
+                } catch {
+                    migrationResult = "Failed: \(error.localizedDescription)"
+                }
+            }
+            if let migrationResult {
+                Text(migrationResult)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             #if os(macOS)
             Button("Change Library Folder…") { showingFolderImporter = true }
             #endif
@@ -117,18 +132,51 @@ struct SettingsView: View {
 
     // MARK: - Downloads
 
+    private func qualityLabel(_ title: String, _ subtitle: String) -> some View {
+        VStack(alignment: .leading) {
+            Text(title)
+            Text(subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
     @ViewBuilder
     private var downloadsSection: some View {
         Section {
-            Picker("Resolution Cap", selection: $settings.downloadResolutionCap) {
-                ForEach(DownloadResolutionCap.allCases) { cap in
-                    Text(cap.label).tag(cap)
-                }
-            }
+            Toggle("Download on Metered Networks", isOn: $settings.allowMeteredDownloads)
         } header: {
             Text("Downloads")
         } footer: {
-            Text("Constrains which stream variant is picked when you download video — a selection filter, not a re-encode. Downloads always keep whatever codec YouTube served (§3); this just bounds file size up front. Audio downloads are never capped. You can override this per-download from the Search tab.")
+            Text("When off, nothing downloads on mobile data or hotspots. To protect a metered home network, turn on Low Data Mode for it.")
+        }
+        .listRowBackground(sectionGlassBackground)
+
+        Section {
+            Picker("Audio Quality", selection: $settings.audioQuality) {
+                ForEach(AudioQuality.allCases) { quality in
+                    qualityLabel(quality.title, quality.subtitle).tag(quality)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } header: {
+            Text("Audio Quality")
+        }
+        .listRowBackground(sectionGlassBackground)
+
+        Section {
+            Picker("Video Quality", selection: $settings.videoQuality) {
+                ForEach(VideoQuality.allCases) { quality in
+                    qualityLabel(quality.title, quality.subtitle).tag(quality)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } header: {
+            Text("Video Quality")
+        } footer: {
+            Text("Sizes are estimates for a 3.5-minute song.")
         }
         .listRowBackground(sectionGlassBackground)
     }
@@ -161,6 +209,7 @@ struct SettingsView: View {
     private var playbackSection: some View {
         Section {
             Toggle("Normalize Volume", isOn: $settings.normalizeVolume)
+            Toggle("Native Player (Beta)", isOn: $settings.useNativePlayer)
             Picker("Crossfade", selection: $settings.crossfadeDuration) {
                 ForEach(crossfadeOptions, id: \.self) { duration in
                     Text(duration == 0 ? "Off" : "\(Int(duration))s").tag(duration)

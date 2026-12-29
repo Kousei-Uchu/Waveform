@@ -45,6 +45,20 @@ public final class MediaPlayerController: NSObject, ObservableObject {
     @Published public private(set) var currentTime: TimeInterval = 0
     @Published public private(set) var duration: TimeInterval = 0
     @Published public private(set) var currentKind: TrackKind?
+    /// The current entry wants video but has none, so its audio is playing.
+    @Published public private(set) var videoUnavailable = false
+    private var videoSink: AnyCancellable?
+    private var preload: Preload?
+    private var preloadingEntryID: UUID?
+    private static let preloadLead: TimeInterval = 10
+
+    private struct Preload {
+        let entryID: UUID
+        let target: Resolve.StreamTarget
+        /// True if the standby engine already holds the file.
+        let isLoaded: Bool
+        let date = Date()
+    }
 
     /// Read-only from the outside — use the transport methods below to
     /// control playback. Exposed so a view can embed it via
@@ -117,6 +131,28 @@ public final class MediaPlayerController: NSObject, ObservableObject {
             .sink { [weak self] _ in
                 self?.handleQueueChange()
             }
+        videoSink = queue.$entries
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.attachVideoIfNowAvailable()
+            }
+    }
+
+    /// Switches from the audio stand-in to the video once it's downloaded,
+    /// without restarting the song.
+    private func attachVideoIfNowAvailable() {
+        guard videoUnavailable,
+              let entry = queue.current, entry.id == currentEntryID,
+              let url = entry.playable.libraryItem?.fileURL(for: .video)
+        else { return }
+        let position = activePlayer.currentTime
+        let volume = activePlayer.volume
+        let wasPlaying = status == .playing
+        activePlayer.load(url: url, audioSlaveURL: nil)
+        activePlayer.volume = volume
+        if wasPlaying { activePlayer.play() }
+        activePlayer.seek(to: position)
+        videoUnavailable = false
     }
 
     deinit {
@@ -204,6 +240,38 @@ public final class MediaPlayerController: NSObject, ObservableObject {
             updateCrossfade(state)
         } else {
             maybeBeginCrossfade()
+            maybePreloadNext()
+        }
+    }
+
+    /// Gets the next track ready shortly before this one ends, when no
+    /// crossfade is going to do it. Local files are loaded into the standby
+    /// engine; streams only have their URL resolved, to avoid using data on
+    /// something that may be skipped.
+    private func maybePreloadNext() {
+        guard status == .playing, duration > 0 else { return }
+        let remaining = duration - currentTime
+        guard remaining > 0, remaining <= Self.preloadLead else { return }
+        guard let next = queue.peekNext(), next.id != currentEntryID,
+              preload?.entryID != next.id, preloadingEntryID != next.id
+        else { return }
+        let willCrossfade = settings.crossfadeDuration > 0 && currentKind == .audio
+            && next.kind == .audio && next.playable.isDownloaded
+        guard !willCrossfade else { return }
+
+        preloadingEntryID = next.id
+        let current = currentEntryID
+        Task { [weak self] in
+            guard let self else { return }
+            let target = try? await self.resolvedTarget(for: next)
+            self.preloadingEntryID = nil
+            // Too late if the track changed while resolving.
+            guard let target, self.currentEntryID == current, self.crossfadeState == nil else { return }
+            let isLocal = target.url.isFileURL
+            if isLocal {
+                self.standbyPlayer.load(url: target.url, audioSlaveURL: nil)
+            }
+            self.preload = Preload(entryID: next.id, target: target, isLoaded: isLocal)
         }
     }
 
@@ -240,6 +308,7 @@ public final class MediaPlayerController: NSObject, ObservableObject {
             return
         }
 
+        preload = nil
         let incoming = standbyPlayer
         // Always a local library file (guarded above), never an audio
         // slave pairing.
@@ -281,6 +350,7 @@ public final class MediaPlayerController: NSObject, ObservableObject {
             activeIsA.toggle()
             currentEntryID = state.nextEntry.id
             currentKind = state.nextEntry.kind
+            videoUnavailable = false
             currentTime = 0
             duration = 0
             // The track we crossfaded into is already playing on what's
@@ -336,19 +406,45 @@ public final class MediaPlayerController: NSObject, ObservableObject {
         guard entry.id != currentEntryID else { return }
         currentEntryID = entry.id
         currentKind = entry.kind
+        videoUnavailable = false
         status = .loading
 
+        // Use what was prepared, unless it's for another track or a stream
+        // URL that has had time to expire.
+        var ready: Preload?
+        if let preload, preload.entryID == entry.id, preload.isLoaded || preload.date.timeIntervalSinceNow > -60 {
+            ready = preload
+        } else if preload?.isLoaded == true {
+            standbyPlayer.clear()
+        }
+        preload = nil
+
         do {
-            let target = try await resolvedTarget(for: entry)
+            let target: Resolve.StreamTarget
+            if let ready {
+                target = ready.target
+            } else {
+                target = try await resolvedTarget(for: entry)
+            }
             guard entry.id == currentEntryID else { return } // queue moved on while resolving
 
             let gain = await resolvedGain(for: entry.playable, kind: entry.kind, fileURL: target.url)
             guard entry.id == currentEntryID else { return }
 
-            activePlayer.load(url: target.url, audioSlaveURL: target.audioSlaveURL)
+            if ready?.isLoaded == true, standbyPlayer.isLoaded {
+                let finished = activePlayer
+                activeIsA.toggle()
+                finished.pause()
+                finished.clear()
+            } else {
+                activePlayer.load(url: target.url, audioSlaveURL: target.audioSlaveURL)
+            }
             activePlayer.volume = gain
             currentTime = 0
             duration = 0
+            videoUnavailable = entry.kind == .video
+                && entry.playable.libraryItem != nil
+                && entry.playable.libraryItem?.fileURL(for: .video) == nil
             play()
             await updateNowPlayingMetadata(for: entry)
         } catch {
@@ -364,7 +460,8 @@ public final class MediaPlayerController: NSObject, ObservableObject {
     private func resolvedTarget(for entry: QueueEntry) async throws -> Resolve.StreamTarget {
         switch entry.playable {
         case .library(let item):
-            guard let url = item.fileURL(for: entry.kind) else {
+            let standIn = entry.kind == .video ? item.fileURL(for: .audio) : nil
+            guard let url = item.fileURL(for: entry.kind) ?? standIn else {
                 throw PlaybackLoadError.missingTrack(kind: entry.kind, title: item.title)
             }
             return Resolve.StreamTarget(url: url)

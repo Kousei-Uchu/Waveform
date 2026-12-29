@@ -46,7 +46,9 @@ struct WaveformApp: App {
             // Resolved fresh, right before playback needs it — never
             // cached — since YouTube's stream URLs expire (§4).
             resolveStreamURL: { ref, kind in try await Resolve.streamTarget(for: ref, kind: kind) },
-            engineFactory: { VLCPlaybackEngine() }
+            engineFactory: {
+                HybridPlaybackEngine(fallback: VLCPlaybackEngine(), prefersNative: { settings.useNativePlayer })
+            }
         )
         let acquireSettings = AcquireSettingsStore()
         _vaultStore = StateObject(wrappedValue: vaultStore)
