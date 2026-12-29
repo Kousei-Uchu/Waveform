@@ -114,10 +114,13 @@ public enum WaveformCorrelation {
         var result: [Float] = []
         result.reserveCapacity(samples.count / window)
         var i = 0
-        while i + window <= samples.count {
+        // The resampler can return slightly fewer frames than the ratio
+        // predicts, so keep a final window that's at least half full.
+        while i + window / 2 <= samples.count {
+            let length = min(window, samples.count - i)
             var sumOfSquares: Float = 0
-            vDSP_svesq(samples.baseAddress! + i, 1, &sumOfSquares, vDSP_Length(window))
-            result.append(sqrtf(sumOfSquares / Float(window)))
+            vDSP_svesq(samples.baseAddress! + i, 1, &sumOfSquares, vDSP_Length(length))
+            result.append(sqrtf(sumOfSquares / Float(length)))
             i += window
         }
         return result

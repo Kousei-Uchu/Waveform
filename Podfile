@@ -34,6 +34,14 @@ target 'WaveformWidgets' do
 end
 
 post_install do |installer|
+  # The VLC pods declare minimums older than current Xcode can build.
+  installer.pods_project.targets.each do |target|
+    target.build_configurations.each do |config|
+      config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '18.0'
+      config.build_settings['MACOSX_DEPLOYMENT_TARGET'] = '14.0'
+    end
+  end
+
   vlc_header = File.join(
     installer.sandbox.root,
     'VLCKit/VLCKit.framework/Headers/VLCMediaThumbnailer.h'

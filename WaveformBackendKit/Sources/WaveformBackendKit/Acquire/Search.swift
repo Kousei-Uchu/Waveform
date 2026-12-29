@@ -1345,11 +1345,9 @@ public actor SpotifyClient {
         albumOverride: JSONValue? = nil
     ) -> SearchCandidate? {
 
-        guard let id = track["id"] as? String,
-              let name = track["name"] as? String
-        else {
-            return nil
-        }
+        guard let name = track["name"] as? String else { return nil }
+        let id = (track["id"] as? String) ?? Self.spotifyID(fromURI: track["uri"] as? String, kind: "track")
+        guard let id else { return nil }
 
         let artistDicts = extractArtists(from: track)
 
@@ -1399,8 +1397,8 @@ public actor SpotifyClient {
             ?? extractPathfinderImage(album["coverArt"])
 
         let durationMS =
-            (track["duration"] as? [String: Any])?["totalMilliseconds"]
-                as? NSNumber
+            (track["duration"] as? [String: Any])?["totalMilliseconds"] as? NSNumber
+            ?? (track["trackDuration"] as? [String: Any])?["totalMilliseconds"] as? NSNumber
 
         let spotifyURL =
             "https://open.spotify.com/track/\(id)"
