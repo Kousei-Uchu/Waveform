@@ -351,6 +351,10 @@ public enum Search {
             WFLog.search.debug("YouTube (\(String(describing: source), privacy: .public)) search for \"\(query, privacy: .public)\" returned \(results.count) result(s).")
             return (results, nil)
         } catch {
+            if isCancellation(error) {
+                WFLog.search.debug("YouTube search for \"\(query, privacy: .public)\" superseded by a newer query.")
+                return ([], nil)
+            }
             WFLog.search.error("YouTube search for \"\(query, privacy: .public)\" failed: \(error.localizedDescription, privacy: .public)")
             return ([], error.localizedDescription)
         }
@@ -366,6 +370,10 @@ public enum Search {
             WFLog.search.debug("Spotify search for \"\(query, privacy: .public)\" returned \(results.count) result(s).")
             return (results, nil)
         } catch {
+            if isCancellation(error) {
+                WFLog.search.debug("Spotify search for \"\(query, privacy: .public)\" superseded by a newer query.")
+                return ([], nil)
+            }
             WFLog.search.error("Spotify search for \"\(query, privacy: .public)\" failed: \(error.localizedDescription, privacy: .public)")
             return ([], error.localizedDescription)
         }
@@ -498,6 +506,19 @@ public enum YouTubeSearchSource: String, Sendable, Equatable {
 /// on-device via YouTubeKit (`Resolve.swift`), using nothing but its
 /// video ID — the backend is never involved in that step and never
 /// sees it happen.
+/// True for both flavors of "this request was superseded, not broken":
+/// Swift Task cancellation (`CancellationError`) and `URLSession`'s own
+/// cancellation (`URLError.cancelled`, thrown when a task is
+/// `.cancel()`-ed directly — what happens here, since search-as-you-type
+/// cancels the previous in-flight request each time a new query comes
+/// in). Neither indicates a broken network path or backend problem, so
+/// neither should be logged as an error.
+func isCancellation(_ error: Error) -> Bool {
+    if error is CancellationError { return true }
+    if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+    return false
+}
+
 enum YouTubeSearch {
     static func search(_ query: String, source: YouTubeSearchSource) async throws -> [SearchCandidate] {
         guard var components = URLComponents(
@@ -526,6 +547,10 @@ enum YouTubeSearch {
         } catch let error as SearchError {
             throw error
         } catch {
+            if isCancellation(error) {
+                WFLog.search.debug("Search backend request for \"\(query, privacy: .public)\" at \(url.absoluteString, privacy: .public) superseded by a newer query.")
+                throw error
+            }
             // Catches everything below the HTTP layer — DNS failure,
             // sandboxed-app network-client entitlement missing, TLS
             // issues, timeouts — cases where the request never got a

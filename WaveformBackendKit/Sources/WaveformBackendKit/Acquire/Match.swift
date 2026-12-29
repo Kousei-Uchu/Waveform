@@ -430,15 +430,19 @@ public enum Match {
         do {
             candidates = try await YouTubeSearch.search(query, source: youtubeSource)
         } catch {
-            // Previously swallowed via `try?` — the only symptom was a
-            // generic "returned no candidates" a few lines down, with
-            // no way to tell a real network/backend failure apart from
-            // a legitimately empty result. Log the actual error here
-            // so a broken backend connection (auth, sandboxing, DNS,
-            // timeout, etc.) is visible immediately instead of looking
-            // identical to "nothing matched."
-            WFLog.match.error("YouTube search backend request for \"\(query, privacy: .public)\" failed: \(error.localizedDescription, privacy: .public)")
-            candidates = []
+            if isCancellation(error) {
+                candidates = []
+            } else {
+                // Previously swallowed via `try?` — the only symptom was a
+                // generic "returned no candidates" a few lines down, with
+                // no way to tell a real network/backend failure apart from
+                // a legitimately empty result. Log the actual error here
+                // so a broken backend connection (auth, sandboxing, DNS,
+                // timeout, etc.) is visible immediately instead of looking
+                // identical to "nothing matched."
+                WFLog.match.error("YouTube search backend request for \"\(query, privacy: .public)\" failed: \(error.localizedDescription, privacy: .public)")
+                candidates = []
+            }
         }
         if raw.origin == .youtube {
             candidates.insert(raw, at: 0)
